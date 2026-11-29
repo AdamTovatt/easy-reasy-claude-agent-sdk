@@ -683,4 +683,113 @@ public class MessageParserTests
         Assert.Null(rateLimitEvent.Uuid);
         Assert.Equal("allowed", rateLimitEvent.RateLimitInfo.Status);
     }
+
+    // The records below are trimmed from a real CLI stream (CLI 2.1.310, claude-opus-5-5, run with
+    // --include-partial-messages): usage, the signature's length and fields the parser does not read
+    // are cut; the keys that remain and their values are as captured.
+
+    private const string CapturedUpdatesAssistantRecord = """
+        {"type":"assistant","message":{"model":"claude-opus-5-5","id":"msg_011ChX4HgCuLW3AaHWUd42XH","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"CAQSwwcKEAgUGAI4AUIIdGhpbmtpbmcS"}]},"parent_tool_use_id":null,"session_id":"433213b3-6d6a-422c-82c2-73183b37c910","uuid":"6d0c2a51-8a43-4f3c-9b1e-3f0f6f7b2a10","thinking_display":"updates","thinking_duration_ms":12086}
+        """;
+
+    private const string CapturedUpdatesThinkingDeltaRecord = """
+        {"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":50}},"session_id":"433213b3-6d6a-422c-82c2-73183b37c910","parent_tool_use_id":null,"uuid":"2effa243-5c54-4ef9-ae6a-bcdeaf2f8a52","thinking_display":"updates","api_message_id":"msg_011ChX4HgCuLW3AaHWUd42XH"}
+        """;
+
+    [Fact]
+    public void Parse_AssistantMessage_WithThinkingDisplay_ExposesIt()
+    {
+        Message? message = ParseRecord(CapturedUpdatesAssistantRecord);
+
+        AssistantMessage assistantMessage = Assert.IsType<AssistantMessage>(message);
+        Assert.Equal(ThinkingDisplay.Updates, assistantMessage.ThinkingDisplay);
+    }
+
+    [Fact]
+    public void Parse_StreamEvent_WithThinkingDisplay_ExposesIt()
+    {
+        Message? message = ParseRecord(CapturedUpdatesThinkingDeltaRecord);
+
+        StreamEvent streamEvent = Assert.IsType<StreamEvent>(message);
+        Assert.Equal(ThinkingDisplay.Updates, streamEvent.ThinkingDisplay);
+    }
+
+    /// <summary>
+    /// Every display the CLI accepts maps to its own case, and a string with no case is
+    /// <see cref="ThinkingDisplay.Unknown"/> rather than no display: the record did say how
+    /// thinking was shown, only in a word this SDK does not know yet.
+    /// </summary>
+    [Theory]
+    [InlineData("omitted", ThinkingDisplay.Omitted)]
+    [InlineData("summarized", ThinkingDisplay.Summarized)]
+    [InlineData("highlights", ThinkingDisplay.Highlights)]
+    [InlineData("updates", ThinkingDisplay.Updates)]
+    [InlineData("something_new", ThinkingDisplay.Unknown)]
+    [InlineData("", ThinkingDisplay.Unknown)]
+    public void Parse_AssistantMessage_MapsThinkingDisplayValue(string displayValue, ThinkingDisplay expected)
+    {
+        Message? message = ParseRecord(WithThinkingDisplay(CapturedUpdatesAssistantRecord, $"\"{displayValue}\""));
+
+        AssistantMessage assistantMessage = Assert.IsType<AssistantMessage>(message);
+        Assert.Equal(expected, assistantMessage.ThinkingDisplay);
+    }
+
+    [Theory]
+    [InlineData("omitted", ThinkingDisplay.Omitted)]
+    [InlineData("summarized", ThinkingDisplay.Summarized)]
+    [InlineData("highlights", ThinkingDisplay.Highlights)]
+    [InlineData("updates", ThinkingDisplay.Updates)]
+    [InlineData("something_new", ThinkingDisplay.Unknown)]
+    public void Parse_StreamEvent_MapsThinkingDisplayValue(string displayValue, ThinkingDisplay expected)
+    {
+        Message? message = ParseRecord(WithThinkingDisplay(CapturedUpdatesThinkingDeltaRecord, $"\"{displayValue}\""));
+
+        StreamEvent streamEvent = Assert.IsType<StreamEvent>(message);
+        Assert.Equal(expected, streamEvent.ThinkingDisplay);
+    }
+
+    /// <summary>
+    /// A record with no display, an explicit null, or a value that is not a string has no display,
+    /// and the message still parses: the field describes the thinking and must never cost the
+    /// message it rides on.
+    /// </summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("null")]
+    [InlineData("3")]
+    [InlineData("{ \"mode\": \"updates\" }")]
+    public void Parse_AssistantMessage_WithoutStringThinkingDisplay_ThinkingDisplayIsNull(string? displayLiteral)
+    {
+        Message? message = ParseRecord(WithThinkingDisplay(CapturedUpdatesAssistantRecord, displayLiteral));
+
+        AssistantMessage assistantMessage = Assert.IsType<AssistantMessage>(message);
+        Assert.Null(assistantMessage.ThinkingDisplay);
+        Assert.IsType<ThinkingBlock>(Assert.Single(assistantMessage.Content));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("null")]
+    [InlineData("3")]
+    public void Parse_StreamEvent_WithoutStringThinkingDisplay_ThinkingDisplayIsNull(string? displayLiteral)
+    {
+        Message? message = ParseRecord(WithThinkingDisplay(CapturedUpdatesThinkingDeltaRecord, displayLiteral));
+
+        StreamEvent streamEvent = Assert.IsType<StreamEvent>(message);
+        Assert.Null(streamEvent.ThinkingDisplay);
+        Assert.Equal("content_block_delta", streamEvent.Event.GetProperty("type").GetString());
+    }
+
+    /// <summary>
+    /// Replaces the record's <c>thinking_display</c> with <paramref name="displayLiteral"/> (raw
+    /// JSON), or removes it when that is null.
+    /// </summary>
+    private static string WithThinkingDisplay(string record, string? displayLiteral)
+    {
+        const string captured = "\"thinking_display\":\"updates\"";
+        Assert.Contains(captured, record);
+        return displayLiteral == null
+            ? record.Replace("," + captured, "")
+            : record.Replace(captured, "\"thinking_display\":" + displayLiteral);
+    }
 }

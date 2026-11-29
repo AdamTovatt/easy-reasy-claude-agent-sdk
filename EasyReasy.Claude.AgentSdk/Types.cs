@@ -134,6 +134,33 @@ public enum AssistantMessageError
 }
 
 /// <summary>
+/// How the API was asked to show thinking for one response, as the CLI records it in the
+/// <c>thinking_display</c> field beside the message (and on each of its stream events).
+/// <para>
+/// The value changes what a <see cref="ThinkingBlock"/>'s text is. Under
+/// <see cref="Summarized"/> it is a summary of the model's thinking. Under <see cref="Updates"/>
+/// the thinking itself is omitted and any text is a short status line the model wrote for the
+/// reader between tool calls, such as a note saying what it found and what it does next.
+/// </para>
+/// </summary>
+public enum ThinkingDisplay
+{
+    /// <summary>Thinking is omitted; a thinking block carries a signature and no text.</summary>
+    Omitted,
+    /// <summary>A thinking block's text is a summary of the thinking.</summary>
+    Summarized,
+    /// <summary>A thinking block's text is one short title per stretch of thinking.</summary>
+    Highlights,
+    /// <summary>
+    /// Thinking is omitted and a thinking block's text, when it has any, is a status line the
+    /// model wrote for the reader.
+    /// </summary>
+    Updates,
+    /// <summary>A display string the CLI reported that this enum has no case for.</summary>
+    Unknown
+}
+
+/// <summary>
 /// Helper methods for enum string conversion.
 /// </summary>
 internal static class EnumHelpers
@@ -387,6 +414,16 @@ public record AssistantMessage : Message
     public AssistantMessageError? Error { get; init; }
 
     /// <summary>
+    /// How the API was asked to show thinking for this message, read from the record's
+    /// <c>thinking_display</c>, or <c>null</c> when the record carries none or a value that is not
+    /// a string. The CLI writes it on a message that holds thinking, so a message of text or tool
+    /// calls alone normally has none. See <see cref="AgentSdk.ThinkingDisplay"/> for what each
+    /// value makes of a <see cref="ThinkingBlock"/>'s text.
+    /// </summary>
+    [JsonPropertyName("thinking_display")]
+    public ThinkingDisplay? ThinkingDisplay { get; init; }
+
+    /// <summary>
     /// Token usage for the single API response this message represents. Unlike
     /// <see cref="ResultMessage.Usage"/>, which is cumulative across every step in a
     /// turn, this reflects one request — so input + cache-read + cache-creation tokens
@@ -486,6 +523,15 @@ public record StreamEvent : Message
     /// <summary>ID of the parent tool use if this event is for a subagent.</summary>
     [JsonPropertyName("parent_tool_use_id")]
     public string? ParentToolUseId { get; init; }
+
+    /// <summary>
+    /// How the API was asked to show thinking for the response this event belongs to, read from
+    /// the record's <c>thinking_display</c>, or <c>null</c> when the record carries none or a
+    /// value that is not a string. It lets a <c>thinking_delta</c> be read for what it is while
+    /// the message is still streaming; see <see cref="AgentSdk.ThinkingDisplay"/>.
+    /// </summary>
+    [JsonPropertyName("thinking_display")]
+    public ThinkingDisplay? ThinkingDisplay { get; init; }
 }
 
 /// <summary>
