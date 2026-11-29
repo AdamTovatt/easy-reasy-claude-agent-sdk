@@ -56,6 +56,30 @@ internal static class MessageParser
     }
 
     /// <summary>
+    /// Reads the record's <c>thinking_display</c>. Absent, null or not a string is no display,
+    /// rather than a failed message; a string with no case here is
+    /// <see cref="ThinkingDisplay.Unknown"/>, so a value the CLI adds later is still seen as a
+    /// display that was set.
+    /// </summary>
+    private static ThinkingDisplay? ReadThinkingDisplay(JsonElement data)
+    {
+        if (!data.TryGetProperty("thinking_display", out JsonElement display) ||
+            display.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        return display.GetString() switch
+        {
+            "omitted" => ThinkingDisplay.Omitted,
+            "summarized" => ThinkingDisplay.Summarized,
+            "highlights" => ThinkingDisplay.Highlights,
+            "updates" => ThinkingDisplay.Updates,
+            _ => ThinkingDisplay.Unknown
+        };
+    }
+
+    /// <summary>
     /// Parses one content block. A type this SDK does not know becomes an
     /// <see cref="UnknownContentBlock"/> rather than an exception, because the CLI adds block types
     /// over time and one new block must not fail the message, and with it the session, it came in.
@@ -178,6 +202,7 @@ internal static class MessageParser
                     : null,
                 Uuid = ReadUuid(data),
                 Error = error,
+                ThinkingDisplay = ReadThinkingDisplay(data),
                 Usage = message.TryGetProperty("usage", out JsonElement usage) ? usage.Clone() : null
             };
         }
@@ -241,7 +266,8 @@ internal static class MessageParser
                 Event = data.GetProperty("event").Clone(),
                 ParentToolUseId = data.TryGetProperty("parent_tool_use_id", out JsonElement pid)
                     ? pid.GetString()
-                    : null
+                    : null,
+                ThinkingDisplay = ReadThinkingDisplay(data)
             };
         }
         catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException)
