@@ -4,7 +4,10 @@ using Xunit;
 
 namespace EasyReasy.Claude.AgentSdk.Tests;
 
-public class McpBridgeTests
+/// <summary>
+/// Tests for the MCP handler and definition types an in-process server is made of.
+/// </summary>
+public class McpServerHandlersTests
 {
     #region McpToolDefinition Tests
 
@@ -238,155 +241,6 @@ public class McpBridgeTests
 
         Assert.Single(result.Contents);
         Assert.Equal("File content", result.Contents[0].Text);
-    }
-
-    #endregion
-
-    #region SdkMcpBridge Tests
-
-    [Fact]
-    public async Task SdkMcpBridge_HandlesInitializeMessage()
-    {
-        McpServerHandlers handlers = new McpServerHandlers
-        {
-            ListTools = ct => Task.FromResult<IReadOnlyList<McpToolDefinition>>([])
-        };
-
-        await using SdkMcpBridge bridge = new SdkMcpBridge(handlers, "test-server");
-        await bridge.StartAsync();
-
-        JsonElement request = JsonSerializer.SerializeToElement(new
-        {
-            jsonrpc = "2.0",
-            id = 1,
-            method = "initialize",
-            @params = new { }
-        });
-
-        JsonElement response = await bridge.SendMessageAsync(request);
-
-        Assert.Equal("2.0", response.GetProperty("jsonrpc").GetString());
-        Assert.Equal(1, response.GetProperty("id").GetInt32());
-
-        JsonElement result = response.GetProperty("result");
-        Assert.Equal("2024-11-05", result.GetProperty("protocolVersion").GetString());
-        Assert.Equal("test-server", result.GetProperty("serverInfo").GetProperty("name").GetString());
-    }
-
-    [Fact]
-    public async Task SdkMcpBridge_HandlesToolsListMessage()
-    {
-        McpServerHandlers handlers = new McpServerHandlers
-        {
-            ListTools = ct => Task.FromResult<IReadOnlyList<McpToolDefinition>>([
-                new McpToolDefinition { Name = "add", Description = "Add numbers" },
-                new McpToolDefinition { Name = "sub", Description = "Subtract numbers" }
-            ])
-        };
-
-        await using SdkMcpBridge bridge = new SdkMcpBridge(handlers, "calculator");
-        await bridge.StartAsync();
-
-        JsonElement request = JsonSerializer.SerializeToElement(new
-        {
-            jsonrpc = "2.0",
-            id = 2,
-            method = "tools/list"
-        });
-
-        JsonElement response = await bridge.SendMessageAsync(request);
-        JsonElement tools = response.GetProperty("result").GetProperty("tools");
-
-        Assert.Equal(2, tools.GetArrayLength());
-    }
-
-    [Fact]
-    public async Task SdkMcpBridge_HandlesToolsCallMessage()
-    {
-        McpServerHandlers handlers = new McpServerHandlers
-        {
-            CallTool = (name, args, ct) =>
-            {
-                int a = args.GetProperty("a").GetInt32();
-                int b = args.GetProperty("b").GetInt32();
-                int result = name == "add" ? a + b : a - b;
-                return Task.FromResult(new McpToolResult
-                {
-                    Content = [new McpContent { Type = "text", Text = result.ToString() }]
-                });
-            }
-        };
-
-        await using SdkMcpBridge bridge = new SdkMcpBridge(handlers, "calculator");
-        await bridge.StartAsync();
-
-        JsonElement request = JsonSerializer.SerializeToElement(new
-        {
-            jsonrpc = "2.0",
-            id = 3,
-            method = "tools/call",
-            @params = new { name = "add", arguments = new { a = 10, b = 5 } }
-        });
-
-        JsonElement response = await bridge.SendMessageAsync(request);
-        JsonElement result = response.GetProperty("result");
-
-        Assert.Equal("15", result.GetProperty("content")[0].GetProperty("text").GetString());
-    }
-
-    [Fact]
-    public async Task SdkMcpBridge_HandlesUnsupportedMethod()
-    {
-        McpServerHandlers handlers = new McpServerHandlers();
-
-        await using SdkMcpBridge bridge = new SdkMcpBridge(handlers, "test");
-        await bridge.StartAsync();
-
-        JsonElement request = JsonSerializer.SerializeToElement(new
-        {
-            jsonrpc = "2.0",
-            id = 4,
-            method = "unsupported/method"
-        });
-
-        JsonElement response = await bridge.SendMessageAsync(request);
-
-        Assert.True(response.TryGetProperty("error", out JsonElement error));
-        Assert.Equal(-32603, error.GetProperty("code").GetInt32());
-    }
-
-    [Fact]
-    public async Task SdkMcpBridge_ReturnsEmptyToolsWhenNoHandler()
-    {
-        McpServerHandlers handlers = new McpServerHandlers(); // No ListTools handler
-
-        await using SdkMcpBridge bridge = new SdkMcpBridge(handlers, "empty");
-        await bridge.StartAsync();
-
-        JsonElement request = JsonSerializer.SerializeToElement(new
-        {
-            jsonrpc = "2.0",
-            id = 5,
-            method = "tools/list"
-        });
-
-        JsonElement response = await bridge.SendMessageAsync(request);
-        JsonElement tools = response.GetProperty("result").GetProperty("tools");
-
-        Assert.Equal(0, tools.GetArrayLength());
-    }
-
-    [Fact]
-    public void SdkMcpBridge_ThrowsOnNullHandlers()
-    {
-        Assert.Throws<ArgumentNullException>(() => new SdkMcpBridge(null!, "test"));
-    }
-
-    [Fact]
-    public void SdkMcpBridge_ThrowsOnNullServerName()
-    {
-        McpServerHandlers handlers = new McpServerHandlers();
-        Assert.Throws<ArgumentNullException>(() => new SdkMcpBridge(handlers, null!));
     }
 
     #endregion

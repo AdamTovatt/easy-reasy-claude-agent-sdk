@@ -10,9 +10,7 @@ public sealed class McpServerRegistry : Dictionary<string, object>
     /// </summary>
     public McpServerRegistry AddSdk(string serverName, Action<McpSdkServerBuilder> configure)
     {
-        McpSdkServerBuilder builder = new McpSdkServerBuilder(serverName);
-        configure(builder);
-        this[serverName] = builder.Build();
+        this[serverName] = McpServers.SdkServer(serverName, configure);
         return this;
     }
 }
