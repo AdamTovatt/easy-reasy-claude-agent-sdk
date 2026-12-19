@@ -942,7 +942,7 @@ public record McpHttpServerConfig
 /// </summary>
 /// <remarks>
 /// Use this configuration to run an MCP server in the same process as your application.
-/// The server will communicate with Claude Code via the SDK's control protocol bridge.
+/// The SDK serves it to Claude Code over the CLI's control protocol, through an <see cref="Mcp.McpMessageRouter"/>.
 /// </remarks>
 /// <example>
 /// <code>
@@ -970,8 +970,12 @@ public record McpSdkServerConfig
     public string Type => "sdk";
 
     /// <summary>
-    /// The name of the server, used for routing MCP messages.
+    /// The name of the server, reported to MCP clients as <c>serverInfo.name</c>.
     /// </summary>
+    /// <remarks>
+    /// In <see cref="ClaudeAgentOptions.McpServers"/>, the CLI addresses a server by its entry's key, and the SDK
+    /// reports that key as the server's name.
+    /// </remarks>
     [JsonPropertyName("name")]
     public required string Name { get; init; }
 

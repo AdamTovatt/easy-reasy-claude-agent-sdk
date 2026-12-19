@@ -182,12 +182,8 @@ public class ClaudeSDKClient : IClaudeSDKClient
         ) ? ms : 60000;
         TimeSpan initializeTimeout = TimeSpan.FromMilliseconds(Math.Max(timeoutMs, 60000));
 
-        // Create query handler
+        // Create query handler; it serves the in-process SDK MCP servers from the start.
         _queryHandler = new QueryHandler(_transport, _options, initializeTimeout);
-
-        // Initialize SDK MCP servers (in-process) BEFORE starting query handler
-        // This ensures bridges are ready when the CLI sends MCP messages
-        await InitializeSdkMcpServersAsync(cancellationToken);
 
         await _queryHandler.StartAsync(cancellationToken);
         await _queryHandler.InitializeAsync(cancellationToken);
@@ -204,27 +200,6 @@ public class ClaudeSDKClient : IClaudeSDKClient
         {
             // Back-compat: if a string prompt was provided, send it as the first user message.
             await QueryAsync(prompt, cancellationToken: cancellationToken);
-        }
-    }
-
-    private async Task InitializeSdkMcpServersAsync(CancellationToken cancellationToken)
-    {
-        if (_options.McpServers == null || _queryHandler == null)
-            return;
-
-        // Check if McpServers is a dictionary
-        if (_options.McpServers is not Dictionary<string, object> servers)
-            return;
-
-        foreach ((string? name, object? config) in servers)
-        {
-            // Check for SDK server configurations
-            if (config is McpSdkServerConfig sdkConfig)
-            {
-                SdkMcpBridge bridge = new SdkMcpBridge(sdkConfig.Handlers, name);
-                await bridge.StartAsync(cancellationToken);
-                _queryHandler.RegisterSdkMcpBridge(name, bridge);
-            }
         }
     }
 

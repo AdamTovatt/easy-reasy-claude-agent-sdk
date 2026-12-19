@@ -167,6 +167,34 @@ ClaudeAgentOptions options = Claude.Options()
 
 The input schema is inferred from the delegate. A parameter is required unless it is nullable or has a default value. In an object type, whether it is a single args-object parameter or nested anywhere inside one, a property is required unless it is nullable, or when it carries `[Required]`. Nested types are written out inline, and a string-keyed dictionary is an object whose values follow its value type. A type that refers back to itself, directly or through other types, collections or dictionaries, is described once under `$defs` and referenced with `$ref` wherever it appears.
 
+### Serving SDK Tools Over Your Own Transport
+
+`McpMessageRouter` answers MCP JSON-RPC messages for an `McpSdkServerConfig`, so the same tools can be served to another MCP client, for example over a loopback HTTP endpoint. The SDK serves its in-process servers to the Claude CLI through the same router.
+
+```csharp
+using System.Text.Json;
+using EasyReasy.Claude.AgentSdk;
+using EasyReasy.Claude.AgentSdk.Mcp;
+
+McpSdkServerConfig config = McpServers.SdkServer("calculator", sdk => sdk
+    .Tool("add", (double left, double right) => left + right, "Add two numbers"));
+
+IMcpMessageRouter router = new McpMessageRouter(config);
+
+// In your HTTP handler, once the body has parsed as JSON:
+JsonElement? reply = await router.RouteAsync(message, cancellationToken);
+// reply == null: nothing is owed (a notification, or a batch of them); answer 202 Accepted.
+// Otherwise: answer 200 with reply.Value.GetRawText().
+```
+
+- **Messages:** a request, a notification or a batch. A batch is answered with an array of the replies it is owed, an invalid element getting its own -32600. An empty batch is answered with one -32600 error, not an array.
+- **`initialize`:** echoes the client's `protocolVersion` when it is supported (2024-11-05, 2025-03-26, 2025-06-18), otherwise answers the latest. It advertises `tools`, `prompts` or `resources` only when that kind's list handler is set.
+- **`ping`:** answers `{}`.
+- **Notifications:** never answered, and never passed to a handler.
+- **Errors:** a malformed message gets -32600, an unknown method gets -32601, as does `tools/call`, `prompts/get` or `resources/read` when its handler is missing (a list method without its handler answers an empty list), unusable params get -32602, and a handler that throws gets -32603 with the exception's message. A body that is not JSON is the transport's to answer with -32700, since the router takes parsed JSON.
+- **Concurrency:** the router takes no lock. Concurrent calls, and the requests in a batch, run concurrently, so handlers must be safe to call in parallel, or the host must make its calls one at a time. The SDK does the latter for the Claude CLI: each in-process server gets the CLI's messages one at a time.
+- **Cancellation:** the token reaches the handlers. When it is cancelled, the `OperationCanceledException` propagates out of `RouteAsync`.
+
 ### Custom Agents
 
 ```csharp
@@ -240,6 +268,7 @@ dotnet build
 ### Parity Notes
 
 - `BackgroundTasksAsync` (the `background_tasks` control request, moving in-flight foreground tasks to the background — the Ctrl+B equivalent) has no counterpart in the canonical Python `claude-agent-sdk`. It is a .NET-side addition that extends beyond the reference surface.
+- `McpMessageRouter` is a .NET-side addition: it makes public the routing the SDK uses for its in-process MCP servers, so a host can serve them over its own transport.
 
 ### Known Limitations
 

@@ -33,35 +33,7 @@ public static class Claude
         if (options.Hooks != null && options.Hooks.Count > 0)
             return true;
 
-        if (options.McpServers is Dictionary<string, object> servers)
-        {
-            foreach ((string _, object? config) in servers)
-            {
-                if (config is McpSdkServerConfig)
-                    return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static async Task InitializeSdkMcpServersAsync(
-        ClaudeAgentOptions options,
-        QueryHandler queryHandler,
-        CancellationToken cancellationToken)
-    {
-        if (options.McpServers is not Dictionary<string, object> servers)
-            return;
-
-        foreach ((string? name, object? config) in servers)
-        {
-            if (config is McpSdkServerConfig sdkConfig)
-            {
-                SdkMcpBridge bridge = new SdkMcpBridge(sdkConfig.Handlers, name);
-                await bridge.StartAsync(cancellationToken);
-                queryHandler.RegisterSdkMcpBridge(name, bridge);
-            }
-        }
+        return McpServers.SdkServersIn(options.McpServers).Any();
     }
 
     private static async IAsyncEnumerable<Dictionary<string, object?>> SinglePromptStream(
@@ -205,7 +177,6 @@ public static class Claude
         await transport.ConnectAsync(cancellationToken);
 
         await using QueryHandler queryHandler = new QueryHandler(transport, options);
-        await InitializeSdkMcpServersAsync(options, queryHandler, cancellationToken);
         await queryHandler.StartAsync(cancellationToken);
         await queryHandler.InitializeAsync(cancellationToken);
 

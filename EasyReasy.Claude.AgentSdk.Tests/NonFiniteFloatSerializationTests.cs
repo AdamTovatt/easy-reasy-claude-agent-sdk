@@ -192,10 +192,10 @@ public sealed class NonFiniteFloatSerializationTests
 
     #endregion
 
-    #region SdkMcpBridge serialization with NaN/Infinity
+    #region McpMessageRouter serialization with NaN/Infinity
 
     [Fact]
-    public async Task SdkMcpBridge_ToolCallReturningObjectWithNaN_ProducesValidJsonResponse()
+    public async Task McpMessageRouter_ToolCallReturningObjectWithNaN_ProducesValidJsonResponse()
     {
         McpServerHandlers handlers = new McpServerHandlers
         {
@@ -208,8 +208,7 @@ public sealed class NonFiniteFloatSerializationTests
             }
         };
 
-        await using SdkMcpBridge bridge = new SdkMcpBridge(handlers, "test-server");
-        await bridge.StartAsync();
+        McpMessageRouter router = new McpMessageRouter(new McpSdkServerConfig { Name = "test-server", Handlers = handlers });
 
         JsonElement request = JsonSerializer.SerializeToElement(new
         {
@@ -219,7 +218,7 @@ public sealed class NonFiniteFloatSerializationTests
             @params = new { name = "test_tool", arguments = new { } }
         });
 
-        JsonElement response = await bridge.SendMessageAsync(request);
+        JsonElement response = await ReplyToAsync(router, request);
 
         // Should produce valid JSONRPC response
         Assert.Equal("2.0", response.GetProperty("jsonrpc").GetString());
@@ -227,7 +226,7 @@ public sealed class NonFiniteFloatSerializationTests
     }
 
     [Fact]
-    public async Task SdkMcpBridge_ToolCallReturningComplexObjectWithNaN_ProducesValidJsonResponse()
+    public async Task McpMessageRouter_ToolCallReturningComplexObjectWithNaN_ProducesValidJsonResponse()
     {
         McpServerHandlers handlers = new McpServerHandlers
         {
@@ -244,8 +243,7 @@ public sealed class NonFiniteFloatSerializationTests
             }
         };
 
-        await using SdkMcpBridge bridge = new SdkMcpBridge(handlers, "test-server");
-        await bridge.StartAsync();
+        McpMessageRouter router = new McpMessageRouter(new McpSdkServerConfig { Name = "test-server", Handlers = handlers });
 
         JsonElement request = JsonSerializer.SerializeToElement(new
         {
@@ -255,7 +253,7 @@ public sealed class NonFiniteFloatSerializationTests
             @params = new { name = "test_tool", arguments = new { } }
         });
 
-        JsonElement response = await bridge.SendMessageAsync(request);
+        JsonElement response = await ReplyToAsync(router, request);
 
         Assert.Equal("2.0", response.GetProperty("jsonrpc").GetString());
         Assert.True(response.TryGetProperty("result", out _));
@@ -271,8 +269,8 @@ public sealed class NonFiniteFloatSerializationTests
         // This test simulates the full serialization chain:
         // 1. Tool handler returns a complex object with NaN
         // 2. ConvertToToolResult serializes it
-        // 3. SdkMcpBridge wraps it in JSONRPC
-        // 4. The response can be serialized to a JSON string (as QueryHandler does)
+        // 3. McpMessageRouter wraps it in JSONRPC
+        // 4. QueryHandler puts the reply in a control response as it is, and that serializes to a JSON string
 
         McpServerRegistry servers = McpServers.Sdk(
             "test",
@@ -281,8 +279,7 @@ public sealed class NonFiniteFloatSerializationTests
 
         McpSdkServerConfig config = Assert.IsType<McpSdkServerConfig>(servers["test"]);
 
-        await using SdkMcpBridge bridge = new SdkMcpBridge(config.Handlers, "test-server");
-        await bridge.StartAsync();
+        McpMessageRouter router = new McpMessageRouter(config);
 
         JsonElement request = JsonSerializer.SerializeToElement(new
         {
@@ -292,15 +289,12 @@ public sealed class NonFiniteFloatSerializationTests
             @params = new { name = "data_tool", arguments = new { } }
         });
 
-        JsonElement response = await bridge.SendMessageAsync(request);
+        JsonElement response = await ReplyToAsync(router, request);
 
-        // This is what QueryHandler does at line 403 — should not throw
-        object? deserialized = JsonSerializer.Deserialize<object>(response.GetRawText());
-
-        // This is what QueryHandler does at line 270 — should not throw
+        // QueryHandler's mcp_message answer: the router's reply, as it is
         Dictionary<string, object?> wrapper = new Dictionary<string, object?>
         {
-            ["mcp_response"] = deserialized
+            ["mcp_response"] = response
         };
 
         string finalJson = JsonSerializer.Serialize(new
@@ -328,8 +322,7 @@ public sealed class NonFiniteFloatSerializationTests
 
         McpSdkServerConfig config = Assert.IsType<McpSdkServerConfig>(servers["test"]);
 
-        await using SdkMcpBridge bridge = new SdkMcpBridge(config.Handlers, "test-server");
-        await bridge.StartAsync();
+        McpMessageRouter router = new McpMessageRouter(config);
 
         JsonElement request = JsonSerializer.SerializeToElement(new
         {
@@ -339,13 +332,11 @@ public sealed class NonFiniteFloatSerializationTests
             @params = new { name = "data_tool", arguments = new { } }
         });
 
-        JsonElement response = await bridge.SendMessageAsync(request);
-
-        object? deserialized = JsonSerializer.Deserialize<object>(response.GetRawText());
+        JsonElement response = await ReplyToAsync(router, request);
 
         Dictionary<string, object?> wrapper = new Dictionary<string, object?>
         {
-            ["mcp_response"] = deserialized
+            ["mcp_response"] = response
         };
 
         string finalJson = JsonSerializer.Serialize(new
@@ -360,6 +351,13 @@ public sealed class NonFiniteFloatSerializationTests
         });
 
         JsonDocument.Parse(finalJson);
+    }
+
+    private static async Task<JsonElement> ReplyToAsync(McpMessageRouter router, JsonElement request)
+    {
+        JsonElement? reply = await router.RouteAsync(request, CancellationToken.None);
+        Assert.NotNull(reply);
+        return reply.Value;
     }
 
     #endregion

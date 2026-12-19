@@ -20,7 +20,7 @@ internal class QueryHandler : IAsyncDisposable
     private readonly Channel<JsonElement> _messageChannel;
     private readonly Dictionary<string, PendingRequest> _pendingRequests = new();
     private readonly Dictionary<string, HookCallback> _hookCallbacks = new();
-    private readonly Dictionary<string, SdkMcpBridge> _sdkMcpBridges = new();
+    private readonly IReadOnlyDictionary<string, IMcpMessageRouter> _sdkMcpRouters;
     private readonly object _pendingLock = new();
 
     private Task? _readTask;
@@ -42,6 +42,9 @@ internal class QueryHandler : IAsyncDisposable
     // proceeds to close the transport (which kills the process and unblocks the reader).
     private static readonly TimeSpan ReadDrainGrace = TimeSpan.FromSeconds(2);
 
+    // The mcp_response a notification is answered with: an empty result with a null id.
+    private static readonly JsonElement NotificationAcknowledgement = JsonRpc.Result(null, new { });
+
     // How long a control request other than initialize waits for the CLI's answer.
     private static readonly TimeSpan ControlRequestTimeout = TimeSpan.FromSeconds(60);
 
@@ -53,11 +56,23 @@ internal class QueryHandler : IAsyncDisposable
         _transport = transport;
         _options = options;
         _initializeTimeout = initializeTimeout ?? TimeSpan.FromSeconds(60);
+        _sdkMcpRouters = CreateSdkMcpRouters(options.McpServers);
         _messageChannel = Channel.CreateBounded<JsonElement>(new BoundedChannelOptions(100)
         {
             FullMode = BoundedChannelFullMode.Wait
         });
     }
+
+    /// <summary>
+    /// A router for each in-process ("sdk") server in <paramref name="mcpServers"/>, under the name the CLI
+    /// addresses it by, taking that server's messages one at a time (see <see cref="SerialMcpMessageRouter"/>).
+    /// </summary>
+    private static Dictionary<string, IMcpMessageRouter> CreateSdkMcpRouters(object? mcpServers) =>
+        McpServers.SdkServersIn(mcpServers).ToDictionary(
+            server => server.Key,
+            // The key is the name the CLI addresses the server by, so it is also the name the server reports.
+            server => (IMcpMessageRouter)new SerialMcpMessageRouter(
+                new McpMessageRouter(server.Value with { Name = server.Key })));
 
     /// <summary>
     /// Start reading messages from transport.
@@ -421,60 +436,27 @@ internal class QueryHandler : IAsyncDisposable
         string serverName = request.GetProperty("server_name").GetString()!;
         JsonElement message = request.GetProperty("message");
 
-        if (!_sdkMcpBridges.TryGetValue(serverName, out SdkMcpBridge? bridge))
+        JsonElement mcpResponse;
+        if (!_sdkMcpRouters.TryGetValue(serverName, out IMcpMessageRouter? router))
         {
-            // Return JSONRPC error for unknown server wrapped in mcp_response
-            return new Dictionary<string, object?>
+            mcpResponse = JsonRpc.Error(JsonRpc.IdOf(message), JsonRpc.MethodNotFound, $"SDK MCP server '{serverName}' not found");
+        }
+        else
+        {
+            try
             {
-                ["mcp_response"] = new Dictionary<string, object?>
-                {
-                    ["jsonrpc"] = "2.0",
-                    ["id"] = message.TryGetProperty("id", out JsonElement id) ? id.Clone() : null,
-                    ["error"] = new Dictionary<string, object?>
-                    {
-                        ["code"] = -32601,
-                        ["message"] = $"SDK MCP server '{serverName}' not found"
-                    }
-                }
-            };
+                // The control protocol owes the CLI an answer to every mcp_message, a notification's included,
+                // though MCP owes a notification none.
+                mcpResponse = await router.RouteAsync(message, cancellationToken) ?? NotificationAcknowledgement;
+            }
+            catch (Exception ex)
+            {
+                // The router throws only when the read loop's token is cancelled, while the SDK shuts down.
+                mcpResponse = JsonRpc.Error(JsonRpc.IdOf(message), JsonRpc.InternalError, $"MCP server error: {ex.Message}");
+            }
         }
 
-        try
-        {
-            JsonElement response = await bridge.SendMessageAsync(message, cancellationToken);
-            // Wrap the MCP response as expected by the control protocol
-            return new Dictionary<string, object?>
-            {
-                ["mcp_response"] = JsonSerializer.Deserialize<object>(response.GetRawText())
-            };
-        }
-        catch (Exception ex)
-        {
-            // Return JSONRPC error wrapped in mcp_response
-            return new Dictionary<string, object?>
-            {
-                ["mcp_response"] = new Dictionary<string, object?>
-                {
-                    ["jsonrpc"] = "2.0",
-                    ["id"] = message.TryGetProperty("id", out JsonElement id) ? id.Clone() : null,
-                    ["error"] = new Dictionary<string, object?>
-                    {
-                        ["code"] = -32603,
-                        ["message"] = $"MCP server error: {ex.Message}"
-                    }
-                }
-            };
-        }
-    }
-
-    /// <summary>
-    /// Register an SDK MCP server bridge.
-    /// </summary>
-    /// <param name="serverName">The name of the server.</param>
-    /// <param name="bridge">The bridge instance.</param>
-    internal void RegisterSdkMcpBridge(string serverName, SdkMcpBridge bridge)
-    {
-        _sdkMcpBridges[serverName] = bridge;
+        return new Dictionary<string, object?> { ["mcp_response"] = mcpResponse };
     }
 
     /// <summary>
@@ -657,7 +639,7 @@ internal class QueryHandler : IAsyncDisposable
         // If we have SDK MCP servers or hooks, wait for the first result before closing stdin
         // to allow bidirectional control protocol communication (matches Python behavior).
         bool hasHooks = _options.Hooks != null && _options.Hooks.Count > 0;
-        bool hasSdkMcpServers = _sdkMcpBridges.Count > 0;
+        bool hasSdkMcpServers = _sdkMcpRouters.Count > 0;
         if (hasHooks || hasSdkMcpServers)
         {
             try
@@ -731,13 +713,6 @@ internal class QueryHandler : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await CloseAsync();
-
-        // Dispose SDK MCP bridges
-        foreach (SdkMcpBridge bridge in _sdkMcpBridges.Values)
-        {
-            await bridge.DisposeAsync();
-        }
-        _sdkMcpBridges.Clear();
     }
 
     /// <summary>
