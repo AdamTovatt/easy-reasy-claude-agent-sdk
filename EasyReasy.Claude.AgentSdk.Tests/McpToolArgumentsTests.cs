@@ -64,7 +64,7 @@ public sealed class McpToolArgumentsTests
         Tool tool = new Tool((EnumArgs args) => args.Own.ToString());
 
         Assert.Equal(
-            """{"type":"string","enum":["VerySmall","VeryBig"]}""",
+            "{}",
             (await tool.SchemaAsync()).GetProperty("properties").GetProperty("own").GetRawText());
         Assert.Equal("VeryBig", await tool.AcceptedAsync("""{"one":0,"own":"very-big"}"""));
         Assert.Contains("not dashed", await tool.RefusedAsync("""{"one":0,"own":"VeryBig"}"""));
@@ -86,6 +86,91 @@ public sealed class McpToolArgumentsTests
             Assert.Equal("""["LIGHT","DARK"]""", shade.GetProperty("enum").GetRawText());
             Assert.Equal("Dark", await tool.AcceptedAsync("""{"shade":"DARK","amount":1}"""));
         }
+    }
+
+    private sealed class SizeCodeConverter : JsonConverter<Size>
+    {
+        public override Size Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            => reader.GetString() switch { "s" => Size.Small, "b" => Size.Big, _ => throw new JsonException("no code") };
+
+        public override void Write(Utf8JsonWriter writer, Size value, JsonSerializerOptions options)
+            => writer.WriteStringValue(value == Size.Big ? "b" : "s");
+    }
+
+    /// <summary>Named by a member, where it overrides the converter <see cref="Shade"/> declares.</summary>
+    private sealed class ShadeCodeConverter : JsonConverter<Shade>
+    {
+        public override Shade Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            => reader.GetString() == "d" ? Shade.Dark : Shade.Light;
+
+        public override void Write(Utf8JsonWriter writer, Shade value, JsonSerializerOptions options)
+            => writer.WriteStringValue(value == Shade.Dark ? "d" : "l");
+    }
+
+    private sealed class SizeCodeArgs
+    {
+        [JsonConverter(typeof(SizeCodeConverter))] public Size Code { get; set; }
+        [JsonConverter(typeof(SizeCodeConverter))] public Size? Maybe { get; set; }
+        [JsonConverter(typeof(UpperCaseConverter))] public Size Upper { get; set; }
+        [JsonConverter(typeof(ShadeCodeConverter))] public Shade Shade { get; set; }
+        public Size Plain { get; set; }
+    }
+
+    [Fact]
+    public async Task EnumMemberWithItsOwnConverter_IsDescribedByWhatThatWrites()
+    {
+        Tool tool = new Tool((SizeCodeArgs args) => $"{args.Code} {args.Maybe} {args.Upper} {args.Shade} {args.Plain}");
+        JsonElement properties = (await tool.SchemaAsync()).GetProperty("properties");
+
+        Assert.Equal(
+            new[] { """["s","b"]""", """["s","b"]""", """["SMALL","BIG"]""", """["l","d"]""", """["Small","Big"]""" }
+                .Select(names => $"{{\"type\":\"string\",\"enum\":{names}}}"),
+            properties.EnumerateObject().Select(p => p.Value.GetRawText()));
+        Assert.Equal("Big Big Big Dark Big", await tool.AcceptedAsync("""{"code":"b","maybe":"b","upper":"BIG","shade":"d","plain":"Big"}"""));
+        Assert.Contains("no code", await tool.RefusedAsync("""{"code":"Big","upper":"BIG","shade":"d","plain":"Big"}"""));
+    }
+
+    /// <summary>Hands every value on to the options, as a converter that only adds to reading does.</summary>
+    private sealed class DelegatingConverter : JsonConverter<Size>
+    {
+        public override Size Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            => JsonSerializer.Deserialize<Size>(ref reader, options);
+
+        public override void Write(Utf8JsonWriter writer, Size value, JsonSerializerOptions options)
+            => JsonSerializer.Serialize(writer, value, options);
+    }
+
+    private sealed class FailingWriteConverter : JsonConverter<Size>
+    {
+        public override Size Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => Size.Big;
+
+        public override void Write(Utf8JsonWriter writer, Size value, JsonSerializerOptions options)
+            => throw new InvalidOperationException("only reads");
+    }
+
+    private sealed class SameForAllConverter : JsonConverter<Size>
+    {
+        public override Size Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => Size.Big;
+
+        public override void Write(Utf8JsonWriter writer, Size value, JsonSerializerOptions options) => writer.WriteStringValue("any");
+    }
+
+    private sealed class WritingArgs
+    {
+        [JsonConverter(typeof(DelegatingConverter))] public Size Delegated { get; set; }
+        [JsonConverter(typeof(FailingWriteConverter))] public Size Unwritable { get; set; }
+        [JsonConverter(typeof(SameForAllConverter))] public Size Same { get; set; }
+    }
+
+    [Fact]
+    public async Task EnumConverterThatDelegatesFailsOrRepeatsItself_LeavesTheToolRegistered()
+    {
+        Tool tool = new Tool((WritingArgs args) => args.Delegated);
+
+        Assert.Equal(
+            """{"delegated":{"type":"string","enum":["Small","Big"]},"unwritable":{},"same":{"type":"string","enum":["any"]}}""",
+            (await tool.SchemaAsync()).GetProperty("properties").GetRawText());
+        Assert.Equal("Big", await tool.AcceptedAsync("""{"delegated":"Big","unwritable":0,"same":0}"""));
     }
 
     [Theory]
@@ -430,6 +515,27 @@ public sealed class McpToolArgumentsTests
         Assert.Equal("The text on it", Description(properties.GetProperty("label").GetProperty("properties").GetProperty("text")));
     }
 
+    [Description("How urgent")]
+    private enum Urgency { Low, High }
+
+    [Description("A linked note")]
+    private sealed record Linked(Urgency Urgency, Linked? Next, [Description("The one before")] Linked? Previous);
+
+    [Fact]
+    public async Task DescriptionOfAType_IsWrittenWhereTheTypeIs()
+    {
+        const string Properties =
+            """{"urgency":{"type":"string","enum":["Low","High"],"description":"How urgent"},"next":{"$ref":"#/$defs/Linked"},"previous":{"$ref":"#/$defs/Linked","description":"The one before"}}""";
+        JsonElement schema = await new Tool(([Description("The first note")] Linked first) => "ok").SchemaAsync();
+        JsonElement definition = schema.GetProperty("$defs").GetProperty("Linked");
+
+        Assert.Equal("The first note", Description(schema));
+        Assert.Equal("A linked note", Description(definition));
+        Assert.Equal(Properties, schema.GetProperty("properties").GetRawText());
+        Assert.Equal(Properties, definition.GetProperty("properties").GetRawText());
+        Assert.Equal("The item", Description(await new Tool(([Description("The item")] Item item) => "ok").SchemaAsync()));
+    }
+
     [Fact]
     public async Task DescriptionOfASeparateParameter_ReachesTheSchema()
     {
@@ -498,6 +604,7 @@ public sealed class McpToolArgumentsTests
         Assert.Equal("Argument 'item' must not be null. Missing required argument 'text'.", await tool.RefusedAsync("""{"item":null}"""));
     }
 
+    [Description("Free text")]
     [JsonConverter(typeof(TextConverter<Point>))]
     private sealed class Point : IFromText { public string Label { get; set; } = null!; public string Text { get; set; } = null!; }
 
@@ -525,28 +632,37 @@ public sealed class McpToolArgumentsTests
     private sealed record OwnConverterArgs(Point Point, PointList List, PointMap Map);
 
     [Fact]
-    public async Task TypesWithTheirOwnConverter_AreDescribedAsDeclaredAndNotCheckedInside()
+    public async Task TypesWithTheirOwnConverter_AreLeftOpenAndNotCheckedInside()
     {
         Tool tool = new Tool((OwnConverterArgs args) => $"{args.Point.Text} {args.List.Text} {args.Map.Text}");
-        const string ItemSchema = """{"type":"object","properties":{"name":{"type":"string"},"amount":{"type":"integer"}},"required":["name"]}""";
 
         Assert.Equal(
-            """{"point":{"type":"object","properties":{"label":{"type":"string"},"text":{"type":"string"}},"required":["label","text"]},"""
-            + $"\"list\":{{\"type\":\"array\",\"items\":{ItemSchema}}},\"map\":{{\"type\":\"object\",\"additionalProperties\":{ItemSchema}}}}}",
-            (await tool.SchemaAsync()).GetProperty("properties").GetRawText());
+            """{"type":"object","properties":{"point":{"description":"Free text"},"list":{},"map":{}},"required":["point","list","map"]}""",
+            (await tool.SchemaAsync()).GetRawText());
         Assert.Equal("""{"label":null} [{}] {"a":null}""", await tool.AcceptedAsync("""{"point":{"label":null},"list":[{}],"map":{"a":null}}"""));
+    }
+
+    [Fact]
+    public async Task TypeWithItsOwnConverterAsTheOnlyParameter_ReceivesTheWholeArguments()
+    {
         Assert.Equal("{}", await new Tool((PointList list) => list.Text).AcceptedAsync("{}"));
+        Assert.Equal(
+            """{"description":"Free text","type":"object"}""",
+            (await new Tool((Point point) => "ok").SchemaAsync()).GetRawText());
+        Assert.Equal(
+            """{"description":"Where to go","type":"object"}""",
+            (await new Tool(([Description("Where to go")] Point point) => "ok").SchemaAsync()).GetRawText());
     }
 
     [JsonConverter(typeof(JsonNumberEnumConverter<Level>))]
     private enum Level { Low, High }
 
     [Fact]
-    public async Task EnumWhoseConverterWritesNumbers_IsDescribedByItsCSharpNames()
+    public async Task EnumWhoseConverterWritesNumbers_IsDescribedByThem()
     {
         JsonElement schema = await new Tool((Level level) => "ok").SchemaAsync();
 
-        Assert.Equal("""["Low","High"]""", schema.GetProperty("properties").GetProperty("level").GetProperty("enum").GetRawText());
+        Assert.Equal("""{"enum":[0,1]}""", schema.GetProperty("properties").GetProperty("level").GetRawText());
     }
 
     private sealed record BlankDescriptionArgs([Description(" ")] [property: Description("The real one")] string Text);

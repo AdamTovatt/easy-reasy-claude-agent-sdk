@@ -29,15 +29,35 @@ internal sealed class McpSchemaGenerator
             ? new Dictionary<string, object?>(_definitions[Define(args, type)]!)
             : GenerateFor(contract.Root);
 
+        if (contract.Root.Description != null)
+            root["description"] = contract.Root.Description;
+
+        // The arguments are an object, whatever a converter then makes of them.
+        if (contract.Root.Shape is TypeShape.Converted)
+            root["type"] = "object";
+
         if (_definitions.Count > 0)
             root[DefinitionsKeyword] = _definitions;
 
         return root;
     }
 
-    private Dictionary<string, object?> GenerateFor(ArgumentValue value) => value.Shape switch
+    private Dictionary<string, object?> GenerateFor(ArgumentValue value)
+    {
+        Dictionary<string, object?> schema = GenerateShape(value.Shape);
+
+        // A definition carries what its type says, so a reference to it only adds what is said about this use.
+        bool isInDefinition = value.Shape is TypeShape.ObjectOf shape && IsOnCycle(shape.Object) && value.Description == shape.Object.Description;
+        if (value.Description != null && !isInDefinition)
+            schema["description"] = value.Description;
+
+        return schema;
+    }
+
+    private Dictionary<string, object?> GenerateShape(TypeShape shape) => shape switch
     {
         TypeShape.Scalar scalar => ScalarSchema(scalar.Type),
+        TypeShape.Converted converted => ConvertedSchema(converted),
         TypeShape.ArrayOf array => new Dictionary<string, object?>
         {
             ["type"] = "array",
@@ -50,14 +70,14 @@ internal sealed class McpSchemaGenerator
         },
         TypeShape.ObjectOf { Object: { Type: Type type } target } when IsOnCycle(target)
             => new Dictionary<string, object?> { ["$ref"] = $"#/{DefinitionsKeyword}/{Define(target, type)}" },
-        TypeShape.ObjectOf shape => GenerateObjectSchema(shape.Object),
+        TypeShape.ObjectOf { Object: ArgumentObject target } => GenerateObjectSchema(target),
         TypeShape other => throw UnhandledShape(other)
     };
 
     private static Dictionary<string, object?> ScalarSchema(Type type)
     {
         if (type.IsEnum)
-            return new Dictionary<string, object?> { ["type"] = "string", ["enum"] = EnumNames(type) };
+            return new Dictionary<string, object?> { ["type"] = "string", ["enum"] = Enum.GetNames(type) };
 
         switch (Type.GetTypeCode(type))
         {
@@ -95,28 +115,19 @@ internal sealed class McpSchemaGenerator
         return schema;
     }
 
-    /// <summary>
-    /// The names an enum binds from. One with a converter of its own is asked how it writes each value, unless it
-    /// can't write or writes something else than names.
-    /// </summary>
-    private static string[] EnumNames(Type type)
+    private static Dictionary<string, object?> ConvertedSchema(TypeShape.Converted converted)
     {
-        if (!McpArgumentContract.HasOwnConverter(type))
-            return Enum.GetNames(type);
+        Dictionary<string, object?> schema = new Dictionary<string, object?>();
 
-        try
+        if (converted.WrittenValues is IReadOnlyList<JsonElement> written)
         {
-            JsonElement[] written = Enum.GetValues(type).Cast<object>()
-                .Select(v => JsonSerializer.SerializeToElement(v, type, McpArgumentContract.BindingOptions))
-                .ToArray();
-            return written.All(w => w.ValueKind == JsonValueKind.String)
-                ? written.Select(w => w.GetString()!).Distinct().ToArray()
-                : Enum.GetNames(type);
+            if (written.All(w => w.ValueKind == JsonValueKind.String))
+                schema["type"] = "string";
+
+            schema["enum"] = written;
         }
-        catch (Exception ex) when (ex is NotSupportedException or NotImplementedException)
-        {
-            return Enum.GetNames(type);
-        }
+
+        return schema;
     }
 
     /// <summary>
@@ -137,7 +148,11 @@ internal sealed class McpSchemaGenerator
         // Reserve the slot before generating so a type is listed ahead of the cyclic types it reaches,
         // and so its own references inside the body find its key instead of defining it again.
         _definitions[key] = null;
-        _definitions[key] = GenerateObjectSchema(target);
+        Dictionary<string, object?> definition = GenerateObjectSchema(target);
+        if (target.Description != null)
+            definition["description"] = target.Description;
+
+        _definitions[key] = definition;
         return key;
     }
 
@@ -173,7 +188,7 @@ internal sealed class McpSchemaGenerator
     /// </summary>
     private static bool Embeds(ArgumentValue value, ArgumentObject target, HashSet<ArgumentObject> visited) => value.Shape switch
     {
-        TypeShape.Scalar => false,
+        TypeShape.Scalar or TypeShape.Converted => false,
         TypeShape.ArrayOf array => Embeds(array.Items, target, visited),
         TypeShape.MapOf map => Embeds(map.Values, target, visited),
         TypeShape.ObjectOf shape => shape.Object == target
@@ -189,15 +204,7 @@ internal sealed class McpSchemaGenerator
     {
         Dictionary<string, object?> properties = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (ArgumentMember member in target.Members)
-        {
-            Dictionary<string, object?> property = GenerateFor(member.Value);
-
-            // What the member says about itself is closer to its use than what its type says.
-            if (member.Description != null)
-                property["description"] = member.Description;
-
-            properties[member.JsonName] = property;
-        }
+            properties[member.JsonName] = GenerateFor(member.Value);
 
         Dictionary<string, object?> schema = new Dictionary<string, object?>
         {
@@ -208,9 +215,6 @@ internal sealed class McpSchemaGenerator
         List<string> required = target.Members.Where(m => m.IsRequired).Select(m => m.JsonName).ToList();
         if (required.Count > 0)
             schema["required"] = required;
-
-        if (target.Description != null)
-            schema["description"] = target.Description;
 
         return schema;
     }
