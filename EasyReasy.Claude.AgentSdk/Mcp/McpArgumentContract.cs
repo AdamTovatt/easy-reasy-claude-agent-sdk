@@ -59,18 +59,20 @@ internal sealed class McpArgumentContract
         return new McpArgumentContract(
             parameters,
             bindsWholeObject: false,
-            new ArgumentValue(new TypeShape.ObjectOf(root), IsNullable: false, AcceptsNull: false, IsOpaque: false));
+            new ArgumentValue(new TypeShape.ObjectOf(root), IsNullable: false, AcceptsNull: false));
     }
 
     // The arguments are always an object, so a value that can't be read from one (a scalar or a list) is a property of
-    // it even when it is the only parameter. Whether a list with its own converter can, only the converter knows.
+    // it even when it is the only parameter. Whether a type with its own converter can, only the converter knows: it gets
+    // the whole object, as a class does, so one that reads anything else has to be one of several parameters or a member.
     private static bool BindsFromWholeObject(ArgumentValue value) => value.Shape switch
     {
         TypeShape.Scalar scalar => scalar.Type == typeof(object)
             || scalar.Type == typeof(JsonNode)
             || scalar.Type == typeof(JsonObject)
             || scalar.Type == typeof(JsonDocument),
-        TypeShape.ArrayOf => value.IsOpaque,
+        TypeShape.ArrayOf => false,
+        TypeShape.Converted converted => !converted.Type.IsEnum,
         _ => true
     };
 
@@ -153,7 +155,7 @@ internal sealed class McpArgumentContract
         if (element.ValueKind == JsonValueKind.Null && !value.AcceptsNull)
             problems.Add(path.Length == 0 ? "The arguments must not be null." : $"Argument '{path}' must not be null.");
 
-        switch (value.IsOpaque ? null : value.Shape)
+        switch (value.Shape)
         {
             case TypeShape.ArrayOf array when element.ValueKind == JsonValueKind.Array:
                 writer.WriteStartArray();
@@ -177,7 +179,8 @@ internal sealed class McpArgumentContract
                 CopyCheckedObject(element, shape.Object, path, writer, problems);
                 break;
 
-            // Copied as raw text: a value of the wrong kind is the serializer's to refuse, with its own message.
+            // Copied as raw text: what a converter reads is its own to judge, and a value of the wrong kind is the
+            // serializer's to refuse, with its own message.
             default:
                 writer.WriteRawValue(element.GetRawText(), skipInputValidation: true);
                 break;

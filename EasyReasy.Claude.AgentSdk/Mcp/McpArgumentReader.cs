@@ -44,11 +44,13 @@ internal sealed class McpArgumentReader
         if (markedRequired)
             value = value with { AcceptsNull = false };
 
+        if (ReadDescription(declarations) is string description)
+            value = value with { Description = description };
+
         return new ArgumentMember(
             jsonName,
             value,
-            IsRequired: isRequired || markedRequired || (!value.IsNullable && !hasDefault),
-            ReadDescription(declarations));
+            IsRequired: isRequired || markedRequired || (!value.IsNullable && !hasDefault));
     }
 
     private static string? ReadDescription(IEnumerable<ICustomAttributeProvider> declarations)
@@ -86,43 +88,59 @@ internal sealed class McpArgumentReader
 
         Type type = Unwrap(declaredType);
         JsonTypeInfo contract = McpArgumentContract.BindingOptions.GetTypeInfo(type);
-        JsonConverter converter = memberConverter ?? contract.Converter;
+        JsonConverter? converter = memberConverter ?? (McpArgumentContract.HasOwnConverter(type) ? contract.Converter : null);
 
         return new ArgumentValue(
-            ReadShape(type, contract, nullability),
+            converter != null ? new TypeShape.Converted(type, type.IsEnum ? WrittenValues(type, converter) : null) : ReadShape(type, contract, nullability),
             isNullable,
             AcceptsNull: isNullable || type == typeof(JsonElement) || ReadsNullItself(converter),
-            IsOpaque: memberConverter != null || contract.Kind == JsonTypeInfoKind.None);
+            ReadDescription([type]));
     }
 
     /// <summary>
-    /// Whether a converter from outside the serializer asked to be given nulls, so what one means is its to say.
+    /// Whether the converter asked to be given nulls, so what one means is its to say.
     /// </summary>
-    private static bool ReadsNullItself(JsonConverter converter)
-        => !IsBuiltIn(converter) && converter.GetType().GetProperty(nameof(JsonConverter<object>.HandleNull))?.GetValue(converter) is true;
+    private static bool ReadsNullItself(JsonConverter? converter)
+        => converter?.GetType().GetProperty(nameof(JsonConverter<object>.HandleNull))?.GetValue(converter) is true;
 
-    private static bool IsBuiltIn(JsonConverter converter) => converter.GetType().Assembly == typeof(JsonConverter).Assembly;
+    /// <summary>
+    /// How an enum's converter writes each of its values, which is what it is taken to read. Null when it can't write.
+    /// </summary>
+    private static IReadOnlyList<JsonElement>? WrittenValues(Type enumType, JsonConverter converter)
+    {
+        // Attached to a property, as it is where it is declared, and not added to the options: a converter that hands
+        // the value on to the options it is given would get it back without end.
+        JsonTypeInfo<WrittenValue> holder = JsonTypeInfo.CreateJsonTypeInfo<WrittenValue>(McpArgumentContract.BindingOptions);
+        JsonPropertyInfo property = holder.CreateJsonPropertyInfo(converter.Type ?? enumType, "value");
+        property.Get = held => ((WrittenValue)held).Value;
+        property.CustomConverter = converter;
+        holder.Properties.Add(property);
+
+        try
+        {
+            return Enum.GetValues(enumType).Cast<object>()
+                .Select(v => JsonSerializer.SerializeToElement(new WrittenValue(v), holder).GetProperty("value"))
+                .DistinctBy(w => w.GetRawText())
+                .ToList();
+        }
+        catch (Exception)
+        {
+            // Arguments are only read, so a converter may not support writing. That never costs the registration.
+            return null;
+        }
+    }
+
+    private sealed record WrittenValue(object Value);
 
     private TypeShape ReadShape(Type type, JsonTypeInfo contract, Nullability? nullability)
     {
-        switch (contract.Kind)
+        return contract.Kind switch
         {
-            case JsonTypeInfoKind.Dictionary:
-                return MapShape(DictionaryValueType(type) ?? typeof(object), nullability);
-            case JsonTypeInfoKind.Enumerable:
-                return ArrayShape(EnumerableElementType(type) ?? typeof(object), nullability);
-            case JsonTypeInfoKind.None when type.IsEnum || IsBuiltIn(contract.Converter):
-                return new TypeShape.Scalar(type);
-        }
-
-        // A type with a converter of its own is described by how it is declared, the best guess at what the
-        // converter reads. A call is not held to it.
-        if (contract.Kind == JsonTypeInfoKind.None && DictionaryValueType(type) is Type valueType)
-            return MapShape(valueType, nullability);
-        if (contract.Kind == JsonTypeInfoKind.None && EnumerableElementType(type) is Type elementType)
-            return ArrayShape(elementType, nullability);
-
-        return new TypeShape.ObjectOf(ReadObject(type, contract));
+            JsonTypeInfoKind.Dictionary => MapShape(DictionaryValueType(type) ?? typeof(object), nullability),
+            JsonTypeInfoKind.Enumerable => ArrayShape(EnumerableElementType(type) ?? typeof(object), nullability),
+            JsonTypeInfoKind.Object => new TypeShape.ObjectOf(ReadObject(type, contract)),
+            _ => new TypeShape.Scalar(type)
+        };
     }
 
     private TypeShape MapShape(Type valueType, Nullability? nullability)
@@ -139,7 +157,7 @@ internal sealed class McpArgumentReader
         // Known before its members are read, so a type that refers back to itself finds itself.
         ArgumentObject read = new ArgumentObject(type, ReadDescription([type]));
         _objects[type] = read;
-        read.SetMembers(contract.Kind == JsonTypeInfoKind.Object ? ReadBoundMembers(contract) : ReadDeclaredProperties(type));
+        read.SetMembers(ReadBoundMembers(contract));
         return read;
     }
 
@@ -149,7 +167,7 @@ internal sealed class McpArgumentReader
     /// </summary>
     private List<ArgumentMember> ReadBoundMembers(JsonTypeInfo contract)
     {
-        ConstructorInfo? constructor = contract.CreateObject == null ? DeserializationConstructor(contract.Type) : null;
+        ConstructorInfo? constructor = DeserializationConstructor(contract);
         ParameterInfo[] constructorParameters = constructor?.GetParameters() ?? [];
         Lazy<object?> untouched = new Lazy<object?>(() => CreateUntouched(contract, constructor));
 
@@ -182,21 +200,6 @@ internal sealed class McpArgumentReader
 
         return members;
     }
-
-    /// <summary>
-    /// The public properties of a type a converter reads. Which of them the converter wants can't be known, so
-    /// this only serves to describe the type.
-    /// </summary>
-    private List<ArgumentMember> ReadDeclaredProperties(Type type)
-        => type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Where(p => p.GetMethod is { IsPublic: true } && p.GetIndexParameters().Length == 0)
-            .Select(p => ReadMember(
-                p.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name ?? JsonNamingPolicy.CamelCase.ConvertName(p.Name),
-                p.PropertyType,
-                [p],
-                p,
-                hasDefault: false))
-            .ToList();
 
     /// <summary>
     /// A new instance to read initializers from, its constructor given nothing. Null when the type can't be
@@ -254,12 +257,17 @@ internal sealed class McpArgumentReader
            && McpArgumentContract.BindingOptions.GetTypeInfo(property.PropertyType).Kind != JsonTypeInfoKind.None;
 
     /// <summary>
-    /// The constructor with parameters the serializer creates the type with, chosen by its documented rule. The
-    /// serializer of .NET 8 doesn't tell which it chose (JsonPropertyInfo.AssociatedParameter does from .NET 9),
-    /// and reading it from the newer package would be this library's only dependency.
+    /// The constructor with parameters the serializer creates the type with, or null when it uses none. Copies the
+    /// serializer's documented rule, because the serializer of .NET 8, which this library targets, doesn't tell which
+    /// it chose. From .NET 9 it does (JsonTypeInfo.ConstructorAttributeProvider and
+    /// JsonPropertyInfo.AssociatedParameter), so targeting that replaces this method.
     /// </summary>
-    private static ConstructorInfo? DeserializationConstructor(Type type)
+    internal static ConstructorInfo? DeserializationConstructor(JsonTypeInfo contract)
     {
+        if (contract.CreateObject != null)
+            return null;
+
+        Type type = contract.Type;
         ConstructorInfo? marked = type
             .GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
             .FirstOrDefault(c => c.IsDefined(typeof(JsonConstructorAttribute)));
