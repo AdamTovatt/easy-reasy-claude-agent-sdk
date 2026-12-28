@@ -165,7 +165,42 @@ ClaudeAgentOptions options = Claude.Options()
     .Build();
 ```
 
-The input schema is inferred from the delegate. A parameter is required unless it is nullable or has a default value. In an object type, whether it is a single args-object parameter or nested anywhere inside one, a property is required unless it is nullable, or when it carries `[Required]`. Nested types are written out inline, and a string-keyed dictionary is an object whose values follow its value type. A type that refers back to itself, directly or through other types, collections or dictionaries, is described once under `$defs` and referenced with `$ref` wherever it appears.
+The input schema is inferred from the delegate, and every call is checked against the same rule before the tool runs. A tool takes separate parameters, or a single class, record or dictionary that the whole arguments object binds to:
+
+```csharp
+using System.ComponentModel;
+
+enum Priority { Low, High }
+
+record CreateTask(
+    [Description("What to do")] string Title,
+    [Description("Left out: nobody")] string? Assignee,
+    List<string> Labels,
+    Priority Priority = Priority.Low);
+
+sdk.Tool("create_task", (CreateTask task) => $"Created {task.Title}", "Create a task");
+```
+
+The rule is the same for separate parameters, for the members of a class or record, and for whatever is nested in them, in lists and in dictionaries:
+
+| Declared as | Left out | Explicit null |
+|---|---|---|
+| Non-nullable, no default (`string Title`, `int Count`) | Refused | Refused |
+| Non-nullable with a default (`Priority Priority = Priority.Low`) | The default | The default |
+| Nullable (`string? Assignee`) | The default, or null | Null |
+| C# `required` or `[JsonRequired]` | Refused | Null if nullable, otherwise refused |
+| `[Required]` | Refused | Refused |
+
+- **Required:** what is refused when left out is what the schema lists as `required`.
+- **Refusals:** the tool isn't run, and the result is an error naming every missing or null argument by its path, such as `Missing required argument 'items[1].name'. Argument 'title' must not be null.` Values of the wrong type are reported one at a time, once nothing is missing or null.
+- **Defaults:** a default is a parameter's default value, or what a property of a new instance holds (`int Limit { get; set; } = 10`). To read those, each class, nested ones included, may be created once when the tool is registered, with nothing given to its constructor's parameters. An initializer that sets the type's own default (`bool Force { get; set; } = false`) can't be told from none: mark it `[DefaultValue(false)]`, or make it nullable, to make it optional. A constructor or getter that throws then doesn't stop the registration: the defaults it hides are not seen, so those properties are required unless marked the same way. A `record struct` is created without its constructor, so the defaults of its constructor parameters don't count.
+- **Nullable annotations:** in code compiled without them, a reference type counts as non-nullable. A member typed as an unconstrained `T` (`Page<T>.First`) counts as nullable when `T` is a reference type, since `Page<string>` and `Page<string?>` are the same type at run time.
+- **Members:** only those the serializer sets are arguments. A computed or `[JsonIgnore]` property is not. Neither is a privately set one, unless a constructor parameter fills it or it has `[JsonInclude]`.
+- **Enums:** described by their names, and bound from a name in any casing or from a number. An enum with its own `[JsonConverter]` is bound by it, and described by the names it writes, or by the C# names if it writes something else or can't write. In a tool's result, an enum returned directly is written as its name, one inside a returned object as its number.
+- **Descriptions:** `[Description]` on a parameter or a member describes it in the schema, ahead of a `[Description]` on its type.
+- **Types with a converter of their own:** checked for being there, but not inside. They are described by their public properties.
+
+Nested types are written out inline, and a dictionary is an object whose values follow its value type. A type that refers back to itself, directly or through other types, collections or dictionaries, is described once under `$defs` and referenced with `$ref` wherever it appears.
 
 ### Serving SDK Tools Over Your Own Transport
 
