@@ -21,6 +21,7 @@ internal class QueryHandler : IAsyncDisposable
     private readonly Dictionary<string, PendingRequest> _pendingRequests = new();
     private readonly Dictionary<string, HookCallback> _hookCallbacks = new();
     private readonly IReadOnlyDictionary<string, IMcpMessageRouter> _sdkMcpRouters;
+    private readonly InFlightControlRequests _inFlightRequests = new();
     private readonly object _pendingLock = new();
 
     private Task? _readTask;
@@ -183,7 +184,9 @@ internal class QueryHandler : IAsyncDisposable
 
                 if (msgType == "control_cancel_request")
                 {
-                    // TODO: Implement cancellation support
+                    if (message.TryGetProperty("request_id", out JsonElement cancelledId)
+                        && cancelledId.ValueKind == JsonValueKind.String)
+                        _inFlightRequests.CancelRequest(cancelledId.GetString()!);
                     continue;
                 }
 
@@ -293,6 +296,9 @@ internal class QueryHandler : IAsyncDisposable
         string requestId = requestIdElement.GetString()!;
         string? subtype = request.GetProperty("subtype").GetString();
 
+        // Recorded before anything is awaited, so a cancellation read right after the request finds it.
+        InFlightControlRequest inFlight = _inFlightRequests.Begin(requestId, request, cancellationToken);
+
         try
         {
             object? responseData = null;
@@ -300,20 +306,23 @@ internal class QueryHandler : IAsyncDisposable
             switch (subtype)
             {
                 case "can_use_tool":
-                    responseData = await HandleCanUseToolAsync(request, cancellationToken);
+                    responseData = await HandleCanUseToolAsync(request, inFlight.CancellationToken);
                     break;
 
                 case "hook_callback":
-                    responseData = await HandleHookCallbackAsync(request, cancellationToken);
+                    responseData = await HandleHookCallbackAsync(request, inFlight.CancellationToken);
                     break;
 
                 case "mcp_message":
-                    responseData = await HandleMcpMessageAsync(request, cancellationToken);
+                    responseData = await HandleMcpMessageAsync(request, inFlight.CancellationToken);
                     break;
 
                 default:
                     throw new ClaudeSDKException($"Unsupported control request subtype: {subtype}");
             }
+
+            if (inFlight.IsWithdrawn)
+                return;
 
             // Send success response
             var successResponse = new
@@ -331,6 +340,10 @@ internal class QueryHandler : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            // The CLI has given up on a request it took back, so it is owed no answer.
+            if (inFlight.IsWithdrawn)
+                return;
+
             // Send error response
             var errorResponse = new
             {
@@ -344,6 +357,10 @@ internal class QueryHandler : IAsyncDisposable
             };
 
             await _transport.WriteAsync(JsonSerializer.Serialize(errorResponse) + "\n", cancellationToken);
+        }
+        finally
+        {
+            _inFlightRequests.End(inFlight);
         }
     }
 
@@ -441,6 +458,13 @@ internal class QueryHandler : IAsyncDisposable
         {
             mcpResponse = JsonRpc.Error(JsonRpc.IdOf(message), JsonRpc.MethodNotFound, $"SDK MCP server '{serverName}' not found");
         }
+        else if (CancelledMcpRequestId(message) is JsonElement cancelledId)
+        {
+            // Acted on here, not routed: the router takes a server's messages one at a time, so behind the very
+            // call it cancels it would never be read.
+            _inFlightRequests.CancelMcpCall(serverName, cancelledId);
+            mcpResponse = NotificationAcknowledgement;
+        }
         else
         {
             try
@@ -451,13 +475,26 @@ internal class QueryHandler : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                // The router throws only when the read loop's token is cancelled, while the SDK shuts down.
+                // The router throws only when the token is cancelled: the CLI called the request off, or the SDK
+                // is shutting down.
                 mcpResponse = JsonRpc.Error(JsonRpc.IdOf(message), JsonRpc.InternalError, $"MCP server error: {ex.Message}");
             }
         }
 
         return new Dictionary<string, object?> { ["mcp_response"] = mcpResponse };
     }
+
+    /// <summary>The id of the request an MCP <c>notifications/cancelled</c> calls off, or null for any other message.</summary>
+    private static JsonElement? CancelledMcpRequestId(JsonElement message) =>
+        message.ValueKind == JsonValueKind.Object
+        && message.TryGetProperty("method", out JsonElement method)
+        && method.ValueKind == JsonValueKind.String
+        && method.GetString() == "notifications/cancelled"
+        && message.TryGetProperty("params", out JsonElement parameters)
+        && parameters.ValueKind == JsonValueKind.Object
+        && parameters.TryGetProperty("requestId", out JsonElement requestId)
+            ? requestId
+            : null;
 
     /// <summary>
     /// Send a control request built from <paramref name="subtype"/> and <paramref name="fields"/>, and wait

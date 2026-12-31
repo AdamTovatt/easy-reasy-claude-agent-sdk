@@ -68,12 +68,36 @@ public class SerialMcpMessageRouterTests
         await third;
     }
 
+    [Fact]
+    public async Task CancelledCall_ReleasesTheGate_WhateverItsHandlerDoes()
+    {
+        ScriptedRouter inner = new ScriptedRouter();
+        SerialMcpMessageRouter gate = new SerialMcpMessageRouter(inner);
+        using CancellationTokenSource cts = new CancellationTokenSource();
+        using ManualResetEventSlim release = new ManualResetEventSlim();
+
+        // The first call never finishes, and blocks whoever runs its cancellation callback.
+        Task<JsonElement?> first = gate.RouteAsync(Message, cts.Token);
+        inner.Token(0).Register(() => release.Wait(TimeSpan.FromSeconds(20)));
+        await cts.CancelAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(inner.Token(0).IsCancellationRequested);
+
+        Task<JsonElement?> second = gate.RouteAsync(Message, CancellationToken.None);
+        await inner.Started(1);
+        Assert.False(inner.Token(1).IsCancellationRequested);
+        inner.Finish(1);
+        await second;
+        release.Set();
+    }
+
     /// <summary>
     /// A router whose calls each wait until the test finishes or fails them, counting how many have begun.
     /// </summary>
     private sealed class ScriptedRouter : IMcpMessageRouter
     {
         private readonly List<TaskCompletionSource<JsonElement?>> _calls = new();
+        private readonly List<CancellationToken> _tokens = new();
         private readonly List<TaskCompletionSource> _started = Enumerable.Range(0, 4)
             .Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))
             .ToList();
@@ -91,9 +115,15 @@ public class SerialMcpMessageRouterTests
             {
                 index = _calls.Count;
                 _calls.Add(call);
+                _tokens.Add(cancellationToken);
             }
             _started[index].TrySetResult();
             return call.Task;
+        }
+
+        public CancellationToken Token(int index)
+        {
+            lock (_calls) return _tokens[index];
         }
 
         public Task Started(int index) => _started[index].Task.WaitAsync(TimeSpan.FromSeconds(10));

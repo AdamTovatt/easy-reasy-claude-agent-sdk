@@ -227,7 +227,7 @@ JsonElement? reply = await router.RouteAsync(message, cancellationToken);
 - **`ping`:** answers `{}`.
 - **Notifications:** never answered, and never passed to a handler.
 - **Errors:** a malformed message gets -32600, an unknown method gets -32601, as does `tools/call`, `prompts/get` or `resources/read` when its handler is missing (a list method without its handler answers an empty list), unusable params get -32602, and a handler that throws gets -32603 with the exception's message. A body that is not JSON is the transport's to answer with -32700, since the router takes parsed JSON.
-- **Concurrency:** the router takes no lock. Concurrent calls, and the requests in a batch, run concurrently, so handlers must be safe to call in parallel, or the host must make its calls one at a time. The SDK does the latter for the Claude CLI: each in-process server gets the CLI's messages one at a time.
+- **Concurrency:** the router takes no lock. Concurrent calls, and the requests in a batch, run concurrently, so handlers must be safe to call in parallel, or the host must make its calls one at a time. The SDK does the latter for the Claude CLI: each in-process server gets the CLI's messages one at a time. A call the CLI cancels, as it does when a turn is interrupted, makes way for the next one at once, so its handler may still be finishing while the next runs.
 - **Cancellation:** the token reaches the handlers. When it is cancelled, the `OperationCanceledException` propagates out of `RouteAsync`.
 
 ### Custom Agents
@@ -305,9 +305,10 @@ dotnet build
 - `BackgroundTasksAsync` (the `background_tasks` control request, moving in-flight foreground tasks to the background — the Ctrl+B equivalent) has no counterpart in the canonical Python `claude-agent-sdk`. It is a .NET-side addition that extends beyond the reference surface.
 - `McpMessageRouter` is a .NET-side addition: it makes public the routing the SDK uses for its in-process MCP servers, so a host can serve them over its own transport.
 
+- When the CLI cancels an in-process tool call (MCP `notifications/cancelled`) or a hook or permission callback (`control_cancel_request`), for example because the turn was interrupted, the `CancellationToken` that call was given is cancelled. A tool or callback that can take long should honour it. The SDK stops waiting for a cancelled tool either way, so the calls after it are not held up.
+
 ### Known Limitations
 
-- `control_cancel_request` is currently ignored (cancellation of in-flight control requests is not implemented yet; matches Python SDK TODO).
 - Teardown (`DisconnectAsync`/`DisposeAsync`) is time-bounded so a hung CLI can never wedge shutdown. If the CLI does not exit within a short grace period after stdin is closed, its process tree is force-killed, which may cut short a slow-persisting session.
 
 ### Running Integration Tests
